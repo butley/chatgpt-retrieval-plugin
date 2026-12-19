@@ -376,15 +376,25 @@ class WeaviateDataStore(DataStore):
         filter: Optional[DocumentMetadataFilter] = None,
         delete_all: Optional[bool] = None,
     ) -> bool:
-        # TODO
         """
         Removes vectors by ids, filter, or everything in the datastore.
         Returns whether the operation was successful.
         """
         if delete_all:
             logger.debug(f"Deleting all vectors in index {WEAVIATE_CLASS}")
-            self.client.schema.delete_all()
-            return True
+            # Every plugin write sets chunk_id. Keep the class and its indexes
+            # intact. Weaviate can cap a batch below the number of matches.
+            while True:
+                result = self.client.batch.delete_objects(
+                    class_name=WEAVIATE_CLASS,
+                    where={"path": ["chunk_id"], "operator": "Like", "valueString": "*"},
+                )["results"]
+                if result["failed"]:
+                    raise RuntimeError("Weaviate failed to delete one or more chunks")
+                if result["successful"] == result["matches"]:
+                    return True
+                if not result["successful"]:
+                    raise RuntimeError("Weaviate deletion made no progress")
 
         if ids:
             operands = [
