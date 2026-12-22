@@ -305,7 +305,7 @@ The API requires the following environment variables to work:
 
 Set `DATASTORE=weaviate` and `RETRIEVAL_OWNER_BINDINGS_FILE` on a dedicated authenticated retrieval service to route accounts to separate collections. Without the bindings setting, the service continues to use `BEARER_TOKEN` and the configured datastore. The local development server requires the legacy configuration.
 
-The bindings file is a private JSON file readable by the server. Set permissions to `0600` or `0400`, keep its directory under operator control, and mount the directory when running the service in a container. The file contains one `installation_id` and a `bindings` array. Each record contains:
+The bindings file is a private JSON file up to 1 MiB, owned by the service account. Set permissions to `0600` or `0400`, keep its directory under operator control, and mount the directory when running the service in a container. The file contains one `installation_id` and a `bindings` array. Each record contains:
 
 | Field | Value |
 |---|---|

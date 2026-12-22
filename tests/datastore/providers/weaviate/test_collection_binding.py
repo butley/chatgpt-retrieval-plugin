@@ -2,6 +2,7 @@ from copy import deepcopy
 from unittest.mock import Mock, call
 
 import pytest
+from loguru import logger
 from weaviate.util import generate_uuid5
 
 from datastore.providers import weaviate_datastore as provider
@@ -172,3 +173,48 @@ async def test_instances_scope_schema_writes_queries_and_deletes(monkeypatch):
         assert [delete.kwargs["class_name"] for delete in deletes] == [name] * 3
         assert client.schema.mock_calls == [call.exists(name), call.get(name)]
     assert ids[0] != ids[1]
+
+
+@pytest.mark.asyncio
+async def test_private_weaviate_diagnostics_exclude_requests_and_provider_errors(monkeypatch):
+    name = "TestPrivate"
+    client = mock_collection(name)
+    monkeypatch.setattr(provider, "Client", Mock(return_value=client))
+    store = provider.WeaviateDataStore(collection_name=name)
+    query_builder = client.query.get.return_value
+    query_builder.with_hybrid.return_value = query_builder
+    query_builder.with_limit.return_value = query_builder
+    query_builder.with_additional.return_value = query_builder
+    query_builder.do.return_value = {"data": {"Get": {name: []}}}
+    client.batch.delete_objects.return_value = {
+        "results": {"successful": 0, "objects": ["private-delete-error"]},
+    }
+    batch = Mock()
+    monkeypatch.setattr(store, "_new_manual_batch", Mock(return_value=batch))
+    chunk = DocumentChunk(
+        id="private-chunk", text="private-text",
+        metadata=DocumentChunkMetadata(document_id="private-id"),
+    )
+    object_id = generate_uuid5(store._chunk_payload(chunk), name)
+    batch.create_objects.return_value = [{
+        "id": object_id,
+        "result": {"errors": {"error": [{"message": "private-provider-error"}]}},
+    }]
+    messages = []
+    handler = logger.add(messages.append, format="{message}")
+    try:
+        await store._query([QueryWithEmbedding(query="private-query", embedding=[0.5])])
+        await store.delete(ids=["private-id"])
+        await store.delete(filter=DocumentMetadataFilter(document_id="private-filter"))
+        with pytest.raises(provider.WeaviateBatchWriteError) as err:
+            await store._upsert({"private-id": [chunk]})
+    finally:
+        logger.remove(handler)
+    assert err.value.failed_ids == ["private-id"]
+    joined = "".join(messages)
+    assert "private batch object" in joined
+    for detail in (
+        "private-query", "private-id", "private-filter",
+        "private-delete-error", "private-provider-error", "private-text",
+    ):
+        assert detail not in joined

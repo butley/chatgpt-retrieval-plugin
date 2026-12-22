@@ -5,16 +5,19 @@ import os
 import secrets
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 from fastapi.testclient import TestClient
+from loguru import logger
 
 os.environ.setdefault("BEARER_TOKEN", "test-token")
 os.environ.setdefault("OPENAI_API_KEY", "test-key")
 
 from models.models import Document, QueryResult  # noqa: E402
 from server import main, owner_routing  # noqa: E402
+from services import file as file_service  # noqa: E402
 
 
 def authorization(token, binding_id=None):
@@ -129,6 +132,33 @@ def test_overlapping_queries_keep_separate_datastores(scoped):
     assert second.json()["results"][0]["query"] == "second"
 
 
+def test_overlapping_file_uploads_parse_request_local_streams(scoped, monkeypatch):
+    _, registry, tokens, stores, _, _ = scoped
+    both_parsing = Barrier(2)
+    original_extract = file_service.extract_text_from_file
+
+    def extract(stream, mimetype):
+        both_parsing.wait(timeout=3)
+        return original_extract(stream, mimetype)
+
+    monkeypatch.setattr(main, "get_document_from_file", file_service.get_document_from_file)
+    monkeypatch.setattr(file_service, "extract_text_from_file", extract)
+    legacy_extract = AsyncMock(side_effect=AssertionError("shared temporary upload path"))
+    monkeypatch.setattr(file_service, "extract_text_from_form_file", legacy_extract)
+
+    with TestClient(main.app) as client, ThreadPoolExecutor(2) as pool:
+        def upload(index):
+            headers = authorization(tokens[index], registry["bindings"][index]["binding_id"])
+            body = f"fixture-{index}".encode()
+            return client.post("/upsert-file", files={"file": ("same.txt", body, "text/plain")}, headers=headers)
+
+        first, second = pool.map(upload, (0, 1))
+    assert first.status_code == second.status_code == 200
+    for i, store in enumerate(stores):
+        assert store.upsert.await_args.args[0][0].text == f"fixture-{i}"
+    legacy_extract.assert_not_called()
+
+
 def test_rejects_unauthorized_credentials_and_forged_selectors_before_datastore(scoped):
     _, registry, tokens, stores, _, uploads = scoped
     binding_id = registry["bindings"][0]["binding_id"]
@@ -163,6 +193,29 @@ def test_rejects_unauthorized_credentials_and_forged_selectors_before_datastore(
     for store in stores:
         assert not (store.query.called or store.upsert.called or store.delete.called)
     uploads.assert_not_called()
+
+
+def test_private_failures_keep_provider_payloads_out_of_logs(scoped):
+    _, registry, tokens, stores, _, _ = scoped
+    secret_detail = "provider echoed a private query and document id"
+    partial = main.WeaviateBatchWriteError(succeeded_ids=["private-success"], failed_ids=["private-failure"])
+    stores[0].query.side_effect = ValueError(secret_detail)
+    stores[0].upsert.side_effect = partial
+    messages = []
+    handler = logger.add(messages.append, format="{message}")
+    try:
+        with TestClient(main.app) as client:
+            headers = authorization(tokens[0], registry["bindings"][0]["binding_id"])
+            assert client.post("/query", json={"queries": []}, headers=headers).status_code == 500
+            response = client.post("/upsert", json={"documents": []}, headers=headers)
+            assert response.status_code == 502
+            assert response.json()["detail"] == partial.as_http_detail()
+    finally:
+        logger.remove(handler)
+    joined = "".join(messages)
+    assert "Private retrieval query failed" in joined
+    assert secret_detail not in joined
+    assert "private-failure" not in joined
 
 
 def test_deletion_accepts_document_or_source_filters_without_broad_deletion(scoped):
@@ -231,6 +284,23 @@ def test_reserved_collection_and_nonprivate_registry_are_rejected(scoped):
     with pytest.raises(owner_routing.OwnerBindingsError, match="private regular"):
         with TestClient(main.app):
             pass
+    factory.assert_not_called()
+
+
+def test_registry_size_and_owner_are_validated_before_provider_startup(scoped, monkeypatch):
+    path, registry, _, _, factory, _ = scoped
+    with path.open("ab") as file:
+        file.write(b" " * (1 << 20))
+    with pytest.raises(owner_routing.OwnerBindingsError, match="exceeds 1 MiB"):
+        with TestClient(main.app):
+            pass
+    write_registry(path, registry)
+    uid = path.stat().st_uid
+    with monkeypatch.context() as patch:
+        patch.setattr(owner_routing.os, "geteuid", lambda: uid + 1)
+        with pytest.raises(owner_routing.OwnerBindingsError, match="owned by the service"):
+            with TestClient(main.app):
+                pass
     factory.assert_not_called()
 
 

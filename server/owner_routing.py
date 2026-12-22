@@ -16,6 +16,7 @@ _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-
 _INSTALLATION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 _COLLECTION = re.compile(r"[A-Z][A-Za-z0-9_]*")
 _DIGEST = re.compile(r"[0-9a-f]{64}")
+_MAX_REGISTRY_BYTES = 1 << 20
 
 
 class OwnerBindingsError(ValueError):
@@ -50,11 +51,19 @@ def _read_registry(path: str):
     # a registry path that has been replaced with a link.
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, encoding="utf-8") as file:
+        with os.fdopen(fd, "rb") as file:
             entry = os.fstat(file.fileno())
-            if not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1 or entry.st_mode & 0o077:
-                raise OwnerBindingsError("Owner bindings must be in a private regular file")
-            return json.load(file, object_pairs_hook=_unique_json_members)
+            if (
+                not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1
+                or entry.st_mode & 0o077 or entry.st_uid != os.geteuid()
+            ):
+                raise OwnerBindingsError("Owner bindings must be in a private regular file owned by the service")
+            if entry.st_size > _MAX_REGISTRY_BYTES:
+                raise OwnerBindingsError("Owner bindings file exceeds 1 MiB")
+            contents = file.read(_MAX_REGISTRY_BYTES + 1)
+            if len(contents) > _MAX_REGISTRY_BYTES:
+                raise OwnerBindingsError("Owner bindings file exceeds 1 MiB")
+            return json.loads(contents, object_pairs_hook=_unique_json_members)
     except (OSError, UnicodeError, json.JSONDecodeError) as err:
         raise OwnerBindingsError("Owner bindings file is unreadable or malformed") from err
 

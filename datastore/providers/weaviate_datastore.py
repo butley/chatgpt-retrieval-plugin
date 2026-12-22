@@ -148,8 +148,8 @@ class WeaviateDataStore(DataStore):
                 messages.append("Weaviate reported an object error without a message")
         return messages
 
-    @staticmethod
     def _confirmed_document_ids(
+        self,
         document_ids: List[str],
         object_document_ids: Dict[str, str],
         batch_responses: List[List[dict]],
@@ -170,8 +170,11 @@ class WeaviateDataStore(DataStore):
                 object_errors = WeaviateDataStore._result_errors(result)
                 if object_errors:
                     failed_ids.add(doc_id)
-                    for message in object_errors:
-                        logger.error(message)
+                    if self._private_collection:
+                        logger.error("Weaviate did not acknowledge a private batch object")
+                    else:
+                        for message in object_errors:
+                            logger.error(message)
                 else:
                     acknowledged_object_ids.add(object_id)
 
@@ -195,15 +198,17 @@ class WeaviateDataStore(DataStore):
         self._collection_name = (
             WEAVIATE_CLASS if collection_name is None else collection_name
         )
+        self._private_collection = collection_name is not None
         schema = deepcopy(SCHEMA)
         schema["class"] = self.collection_name
         auth_credentials = self._build_auth_credentials()
 
         url = os.environ.get("WEAVIATE_URL", WEAVIATE_URL_DEFAULT)
 
-        logger.debug(
-            f"Connecting to weaviate instance at {url} with credential type {type(auth_credentials).__name__}"
-        )
+        if not self._private_collection:
+            logger.debug(
+                f"Connecting to weaviate instance at {url} with credential type {type(auth_credentials).__name__}"
+            )
         self.client = Client(url, auth_client_secret=auth_credentials)
 
         if collection_name is not None:
@@ -304,7 +309,8 @@ class WeaviateDataStore(DataStore):
         # Build every expected object before issuing the first write. That lets a later
         # transport failure mark unattempted objects as unconfirmed rather than successful.
         for doc_id, doc_chunks in chunks.items():
-            logger.debug(f"Upserting {doc_id} with {len(doc_chunks)} chunks")
+            if not self._private_collection:
+                logger.debug(f"Upserting {doc_id} with {len(doc_chunks)} chunks")
             for doc_chunk in doc_chunks:
                 doc_chunk = self._chunk_payload(doc_chunk)
                 doc_uuid = str(generate_uuid5(doc_chunk, self.collection_name))
@@ -348,8 +354,11 @@ class WeaviateDataStore(DataStore):
 
             if pending_objects:
                 batch_responses.append(batch.create_objects())
-        except (RequestException, WeaviateBaseError) as error:
-            logger.exception("Weaviate batch transport failed")
+        except (RequestException, WeaviateBaseError):
+            if self._private_collection:
+                logger.error("Weaviate private batch transport failed")
+            else:
+                logger.exception("Weaviate batch transport failed")
 
         return self._confirmed_document_ids(
             document_ids,
@@ -366,7 +375,8 @@ class WeaviateDataStore(DataStore):
         """
 
         async def _single_query(query: QueryWithEmbedding) -> QueryResult:
-            logger.debug(f"Query: {query.query}")
+            if not self._private_collection:
+                logger.debug(f"Query: {query.query}")
             fields = ["chunk_id", "document_id", "text", "source", "source_id",
                       "url", "created_at", "author", *sorted(self._metadata_fields)]
             builder = self.client.query.get(self.collection_name, fields).with_hybrid(
@@ -415,7 +425,8 @@ class WeaviateDataStore(DataStore):
         Returns whether the operation was successful.
         """
         if delete_all:
-            logger.debug(f"Deleting all vectors in index {self.collection_name}")
+            if not self._private_collection:
+                logger.debug(f"Deleting all vectors in index {self.collection_name}")
             # Every plugin write sets chunk_id. Keep the class and its indexes
             # intact. Weaviate can cap a batch below the number of matches.
             while True:
@@ -438,14 +449,15 @@ class WeaviateDataStore(DataStore):
 
             where_clause = {"operator": "Or", "operands": operands}
 
-            logger.debug(
-                f"Deleting vectors from index {self.collection_name} with ids {ids}"
-            )
+            if not self._private_collection:
+                logger.debug(
+                    f"Deleting vectors from index {self.collection_name} with ids {ids}"
+                )
             result = self.client.batch.delete_objects(
                 class_name=self.collection_name, where=where_clause, output="verbose"
             )
 
-            if not bool(result["results"]["successful"]):
+            if not self._private_collection and not bool(result["results"]["successful"]):
                 logger.debug(
                     f"Failed to delete the following objects: {result['results']['objects']}"
                 )
@@ -454,14 +466,15 @@ class WeaviateDataStore(DataStore):
             self._check_metadata_fields(filter)
             where_clause = self.build_filters(filter)
 
-            logger.debug(
-                f"Deleting vectors from index {self.collection_name} with filter {where_clause}"
-            )
+            if not self._private_collection:
+                logger.debug(
+                    f"Deleting vectors from index {self.collection_name} with filter {where_clause}"
+                )
             result = self.client.batch.delete_objects(
                 class_name=self.collection_name, where=where_clause
             )
 
-            if not bool(result["results"]["successful"]):
+            if not self._private_collection and not bool(result["results"]["successful"]):
                 logger.debug(
                     f"Failed to delete the following objects: {result['results']['objects']}"
                 )

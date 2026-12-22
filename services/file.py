@@ -8,14 +8,21 @@ import docx2txt
 import csv
 import pptx
 from loguru import logger
+from starlette.concurrency import run_in_threadpool
 
 from models.models import Document, DocumentMetadata
 
 
 async def get_document_from_file(
-    file: UploadFile, metadata: DocumentMetadata
+    file: UploadFile, metadata: DocumentMetadata, *, private: bool = False
 ) -> Document:
-    extracted_text = await extract_text_from_form_file(file)
+    if private:
+        await file.seek(0)
+        extracted_text = await run_in_threadpool(
+            extract_text_from_file, file.file, file.content_type or ""
+        )
+    else:
+        extracted_text = await extract_text_from_form_file(file)
 
     doc = Document(text=extracted_text, metadata=metadata)
 

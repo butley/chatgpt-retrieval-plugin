@@ -107,6 +107,13 @@ async def _authorized_datastore(
     return store
 
 
+def _log_request_error(operation: str, error: Exception) -> None:
+    if OWNER_BINDINGS_FILE is not None:
+        logger.error("Private retrieval {} failed ({})", operation, type(error).__name__)
+    else:
+        logger.error(error)
+
+
 app = FastAPI()
 app.mount("/.well-known", StaticFiles(directory=".well-known"), name="static")
 
@@ -143,15 +150,19 @@ async def upsert_file(
     except:
         metadata_obj = DocumentMetadata(source=Source.file)
 
-    document = await get_document_from_file(file, metadata_obj)
-
+    if OWNER_BINDINGS_FILE is None:
+        document = await get_document_from_file(file, metadata_obj)
     try:
+        if OWNER_BINDINGS_FILE is not None:
+            document = await get_document_from_file(file, metadata_obj, private=True)
         ids = await store.upsert([document])
         return UpsertResponse(ids=ids)
     except Exception as e:
-        logger.error(e)
+        _log_request_error("file upsert", e)
+        if OWNER_BINDINGS_FILE is not None and isinstance(e, WeaviateBatchWriteError):
+            raise HTTPException(status_code=502, detail=e.as_http_detail()) from None
         detail = "Internal Service Error" if OWNER_BINDINGS_FILE is not None else f"str({e})"
-        raise HTTPException(status_code=500, detail=detail)
+        raise HTTPException(status_code=500, detail=detail) from None
 
 
 @app.post(
@@ -166,11 +177,11 @@ async def upsert(
         ids = await store.upsert(request.documents)
         return UpsertResponse(ids=ids)
     except WeaviateBatchWriteError as e:
-        logger.error(e)
-        raise HTTPException(status_code=502, detail=e.as_http_detail())
+        _log_request_error("upsert", e)
+        raise HTTPException(status_code=502, detail=e.as_http_detail()) from None
     except Exception as e:
-        logger.error(e)
-        raise HTTPException(status_code=500, detail="Internal Service Error")
+        _log_request_error("upsert", e)
+        raise HTTPException(status_code=500, detail="Internal Service Error") from None
 
 
 @app.post(
@@ -187,8 +198,8 @@ async def query_main(
         )
         return QueryResponse(results=results)
     except Exception as e:
-        logger.error(e)
-        raise HTTPException(status_code=500, detail="Internal Service Error")
+        _log_request_error("query", e)
+        raise HTTPException(status_code=500, detail="Internal Service Error") from None
 
 
 @sub_app.post(
@@ -207,8 +218,8 @@ async def query(
         )
         return QueryResponse(results=results)
     except Exception as e:
-        logger.error(e)
-        raise HTTPException(status_code=500, detail="Internal Service Error")
+        _log_request_error("query", e)
+        raise HTTPException(status_code=500, detail="Internal Service Error") from None
 
 
 @app.delete(
@@ -246,8 +257,8 @@ async def delete(
         )
         return DeleteResponse(success=success)
     except Exception as e:
-        logger.error(e)
-        raise HTTPException(status_code=500, detail="Internal Service Error")
+        _log_request_error("delete", e)
+        raise HTTPException(status_code=500, detail="Internal Service Error") from None
 
 
 @app.on_event("startup")
