@@ -122,3 +122,14 @@ def test_provisioning_endpoint_is_disabled_in_existing_modes(enabled, monkeypatc
     monkeypatch.setattr(main, "get_datastore", AsyncMock())
     with TestClient(main.app) as client:
         assert client.put(ROUTE, headers=authorization(operator), json=new_binding()).status_code == 404
+
+
+def test_shared_service_token_cannot_be_provisioned_as_an_owner_credential(enabled, monkeypatch):
+    operator, _, _, provider = enabled
+    binding = new_binding()
+    monkeypatch.setenv(
+        "RETRIEVAL_OWNER_LEGACY_TOKEN_SHA256", hashlib.sha256(binding["token"].encode()).hexdigest()
+    )
+    with TestClient(main.app) as client:
+        assert client.put(ROUTE, headers=authorization(operator), json=binding).status_code == 409
+    provider.assert_not_called()

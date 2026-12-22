@@ -334,6 +334,20 @@ def test_legacy_mode_still_authenticates_the_single_service_token(monkeypatch):
     store.delete.assert_awaited_once_with(ids=None, filter=None, delete_all=True)
 
 
+def test_owner_queries_refuse_a_static_binding_reusing_the_shared_token(scoped, monkeypatch):
+    _, registry, tokens, stores, _, _ = scoped
+    monkeypatch.setenv(
+        "RETRIEVAL_OWNER_LEGACY_TOKEN_SHA256", hashlib.sha256(tokens[0].encode()).hexdigest()
+    )
+    first = authorization(tokens[0], registry["bindings"][0]["binding_id"])
+    second = authorization(tokens[1], registry["bindings"][1]["binding_id"])
+    with TestClient(main.app) as client:
+        for path in ("/query", "/sub/query"):
+            assert client.post(path, json={"queries": []}, headers=first).status_code == 401
+            assert client.post(path, json={"queries": []}, headers=second).status_code == 200
+    stores[0].query.assert_not_awaited()
+
+
 @pytest.mark.asyncio
 async def test_unauthenticated_local_server_refuses_private_mode(monkeypatch, tmp_path):
     from local_server import main as local_main

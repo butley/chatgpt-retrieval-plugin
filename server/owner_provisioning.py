@@ -47,13 +47,13 @@ def _verify_private_database(path: Path) -> None:
 
 
 class OwnerProvisioner:
-    def __init__(self, database: Path, digest: str, registry: str, reserved_collection: str):
+    def __init__(self, database: Path, digest: str, registry: str, reserved_collections: tuple[str, ...]):
         _verify_private_database(database)
         self._database = database
         self._digest = digest
         self._registry = registry
-        self._reserved_collection = reserved_collection
-        self._installation_id, _ = read_owner_registry(registry, reserved_collection)
+        self._reserved_collections = reserved_collections
+        self._installation_id, _ = read_owner_registry(registry, *reserved_collections)
         self._stores = {}
         with closing(self._connect()) as connection, connection:
             connection.execute("""
@@ -69,14 +69,14 @@ class OwnerProvisioner:
             """)
 
     @classmethod
-    def from_env(cls, registry: Optional[str], reserved_collection: str):
+    def from_env(cls, registry: Optional[str], *reserved_collections: str):
         database = os.environ.get(DATABASE_ENV)
         digest = os.environ.get(TOKEN_DIGEST_ENV)
         if database is None and digest is None:
             return None
         if not registry or not database or not _matches(_DIGEST, digest):
             raise OwnerBindingsError("Owner provisioning configuration is incomplete")
-        return cls(Path(database), digest, registry, reserved_collection)
+        return cls(Path(database), digest, registry, reserved_collections)
 
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self._database, timeout=2)
@@ -106,10 +106,10 @@ class OwnerProvisioner:
 
         # Names are derived only from stable IDs, including the installation namespace.
         collection = f"BafPrivate{_digest(installation)}User{owner.replace('-', '')}"
-        configured_installation, configured = read_owner_registry(self._registry, self._reserved_collection)
+        configured_installation, configured = read_owner_registry(self._registry, *self._reserved_collections)
         if configured_installation != installation:
             raise OwnerBindingsError("Owner provisioning installation changed")
-        if collection.casefold() == self._reserved_collection.casefold() or any(
+        if any(collection.casefold() == name.casefold() for name in self._reserved_collections) or any(
             row.owner_id == owner or row.binding_id == binding or row.token_sha256 == digest
             or row.collection.casefold() == collection.casefold() for row in configured
         ):
