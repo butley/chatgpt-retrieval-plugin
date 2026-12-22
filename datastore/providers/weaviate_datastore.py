@@ -108,6 +108,10 @@ class WeaviateBatchWriteError(RuntimeError):
         }
 
 
+class WeaviateCollectionConflict(ValueError):
+    """An existing collection does not belong to the pending binding."""
+
+
 class WeaviateDataStore(DataStore):
     _metadata_fields = frozenset()
 
@@ -188,12 +192,19 @@ class WeaviateDataStore(DataStore):
             raise WeaviateBatchWriteError(succeeded_ids, failed_document_ids)
         return succeeded_ids
 
-    def __init__(self, *, collection_name: Optional[str] = None):
-        """Bind to one collection. Explicit selections must already be provisioned."""
+    def __init__(
+        self, *, collection_name: Optional[str] = None,
+        managed_binding_id: Optional[str] = None, create_managed: bool = False,
+    ):
+        """Bind to one collection, creating a managed collection only while provisioning."""
         if collection_name is not None and not re.fullmatch(
             r"[A-Z][A-Za-z0-9_]*", collection_name
         ):
             raise ValueError("Invalid Weaviate collection name")
+        if managed_binding_id is not None and collection_name is None:
+            raise ValueError("Managed Weaviate bindings require an explicit collection")
+        if create_managed and managed_binding_id is None:
+            raise ValueError("Managed Weaviate creation requires a binding ID")
 
         self._collection_name = (
             WEAVIATE_CLASS if collection_name is None else collection_name
@@ -209,18 +220,34 @@ class WeaviateDataStore(DataStore):
             logger.debug(
                 f"Connecting to weaviate instance at {url} with credential type {type(auth_credentials).__name__}"
             )
-        self.client = Client(url, auth_client_secret=auth_credentials)
+        if managed_binding_id is None:
+            self.client = Client(url, auth_client_secret=auth_credentials)
+        else:
+            self.client = Client(url, auth_client_secret=auth_credentials, timeout_config=(3, 7))
 
         if collection_name is not None:
+            expected_properties = schema["properties"] + deepcopy(RETRIEVAL_METADATA_SCHEMA)
+            marker = f"BAF owner binding {managed_binding_id}" if managed_binding_id is not None else None
             if not self.client.schema.exists(self.collection_name):
-                raise ValueError("Explicit Weaviate collection has not been provisioned")
+                if not create_managed:
+                    raise ValueError("Explicit Weaviate collection has not been provisioned")
+                schema["description"] = marker
+                schema["properties"] = expected_properties
+                try:
+                    self.client.schema.create_class(schema)
+                except (WeaviateBaseError, RequestException):
+                    # Creation can commit before its response is lost, or run on another worker.
+                    if not self.client.schema.exists(self.collection_name):
+                        raise
             current_schema = self.client.schema.get(self.collection_name)
+            if marker is not None and current_schema.get("description") != marker:
+                raise WeaviateCollectionConflict("Existing collection has a different binding")
             properties = {
                 prop["name"]: prop["dataType"] for prop in current_schema["properties"]
             }
             if current_schema["class"] != self.collection_name or any(
                 properties.get(prop["name"]) != prop["dataType"]
-                for prop in schema["properties"] + RETRIEVAL_METADATA_SCHEMA
+                for prop in expected_properties
             ):
                 raise ValueError("Explicit Weaviate collection has an incompatible schema")
             self._metadata_fields = RETRIEVAL_METADATA_FIELDS

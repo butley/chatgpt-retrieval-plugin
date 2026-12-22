@@ -72,7 +72,7 @@ def _matches(pattern: re.Pattern, value) -> bool:
     return isinstance(value, str) and pattern.fullmatch(value) is not None
 
 
-def read_owner_bindings(path: str, reserved_collection: str) -> List[OwnerBinding]:
+def read_owner_registry(path: str, reserved_collection: str) -> Tuple[str, List[OwnerBinding]]:
     registry = _read_registry(path)
     if not isinstance(registry, dict) or registry.keys() != {"installation_id", "bindings"}:
         raise OwnerBindingsError("Invalid owner bindings registry shape")
@@ -107,7 +107,7 @@ def read_owner_bindings(path: str, reserved_collection: str) -> List[OwnerBindin
         if not row["collection"].endswith(suffix) or row["collection"] == suffix:
             raise OwnerBindingsError("Collection name does not match its owner ID")
         bindings.append(OwnerBinding(installation_id=installation_id, **row))
-    return bindings
+    return installation_id, bindings
 
 
 class OwnerDatastores:
@@ -126,7 +126,8 @@ class OwnerDatastores:
         if os.environ.get("DATASTORE") != "weaviate":
             raise OwnerBindingsError("Owner routing requires the Weaviate datastore")
         stores = {}
-        for binding in read_owner_bindings(path, reserved_collection):
+        _, bindings = read_owner_registry(path, reserved_collection)
+        for binding in bindings:
             if binding.enabled:
                 stores[binding.store_key] = await get_datastore(collection_name=binding.collection)
         return cls(path, reserved_collection, stores)
@@ -135,7 +136,8 @@ class OwnerDatastores:
         # Revocation and rotation take effect on the next request. New or
         # remapped bindings cannot use a provider that startup did not validate.
         token_digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
-        for binding in read_owner_bindings(self._path, self._reserved_collection):
+        _, bindings = read_owner_registry(self._path, self._reserved_collection)
+        for binding in bindings:
             if binding.enabled and hmac.compare_digest(binding.token_sha256, token_digest):
                 if binding.binding_id != binding_assertion:
                     return None
