@@ -2,9 +2,11 @@ from datastore.datastore import DataStore
 import os
 
 
-async def get_datastore() -> DataStore:
+async def get_datastore(*, collection_name: str | None = None) -> DataStore:
     datastore = os.environ.get("DATASTORE")
     assert datastore is not None
+    if collection_name is not None and datastore != "weaviate":
+        raise ValueError("Explicit collections require the Weaviate datastore")
 
     match datastore:
         case "chroma":
@@ -23,7 +25,7 @@ async def get_datastore() -> DataStore:
         case "weaviate":
             from datastore.providers.weaviate_datastore import WeaviateDataStore
 
-            return WeaviateDataStore()
+            return WeaviateDataStore(collection_name=collection_name)
         case "milvus":
             from datastore.providers.milvus_datastore import MilvusDataStore
 

@@ -118,6 +118,12 @@ components:
         author:
           title: Author
           type: string
+        doc_type:
+          title: Document type
+          type: string
+        reference:
+          title: Text reference
+          type: string
         document_id:
           title: Document Id
           type: string
@@ -183,6 +189,12 @@ components:
           type: string
         end_date:
           title: End Date
+          type: string
+        doc_type:
+          title: Document type
+          type: string
+        reference:
+          title: Text reference
           type: string
     HTTPValidationError:
       title: HTTPValidationError

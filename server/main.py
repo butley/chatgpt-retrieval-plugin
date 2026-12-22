@@ -1,7 +1,10 @@
+import hmac
+import json
 import os
+import re
 from typing import Optional
 import uvicorn
-from fastapi import FastAPI, File, Form, HTTPException, Depends, Body, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Depends, Body, Request, UploadFile
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.staticfiles import StaticFiles
 from loguru import logger
@@ -14,26 +17,104 @@ from models.api import (
     UpsertRequest,
     UpsertResponse,
 )
+from datastore.datastore import DataStore
 from datastore.factory import get_datastore
-from datastore.providers.weaviate_datastore import WeaviateBatchWriteError
+from datastore.providers.weaviate_datastore import WEAVIATE_CLASS, WeaviateBatchWriteError
 from services.file import get_document_from_file
+from server.owner_routing import OWNER_BINDINGS_ENV, OwnerBindingsError, OwnerDatastores
 
 from models.models import DocumentMetadata, Source
 
 bearer_scheme = HTTPBearer()
 BEARER_TOKEN = os.environ.get("BEARER_TOKEN")
-assert BEARER_TOKEN is not None
+OWNER_BINDINGS_FILE = os.environ.get(OWNER_BINDINGS_ENV)
+if OWNER_BINDINGS_FILE is None:
+    assert BEARER_TOKEN is not None
 
 OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY")
 assert OPENAI_API_KEY is not None
 
-def validate_token(credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme)):
-    if credentials.scheme != "Bearer" or credentials.credentials != BEARER_TOKEN:
+def _resolve_datastore(
+    request: Request,
+    credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme),
+) -> DataStore:
+    if credentials.scheme != "Bearer":
         raise HTTPException(status_code=401, detail="Invalid or missing token")
-    return credentials
+
+    if OWNER_BINDINGS_FILE is None:
+        if BEARER_TOKEN is None or not hmac.compare_digest(
+            credentials.credentials.encode("utf-8"), BEARER_TOKEN.encode("utf-8")
+        ):
+            raise HTTPException(status_code=401, detail="Invalid or missing token")
+        return datastore
+
+    binding_headers = request.headers.getlist("X-Retrieval-Binding")
+    if len(binding_headers) != 1:
+        raise HTTPException(status_code=401, detail="Invalid credentials or binding")
+    routing = getattr(app.state, "owner_datastores", None)
+    if routing is None:
+        raise HTTPException(status_code=503, detail="Owner routing unavailable")
+    try:
+        selected = routing.resolve(credentials.credentials, binding_headers[0])
+    except OwnerBindingsError as err:
+        raise HTTPException(status_code=503, detail="Owner routing unavailable") from err
+    if selected is None:
+        raise HTTPException(status_code=401, detail="Invalid or missing token")
+    return selected
 
 
-app = FastAPI(dependencies=[Depends(validate_token)])
+_SELECTORS = {
+    "bindingid", "class", "classname", "collection", "collectionname",
+    "installationid", "owner", "ownerid", "userid", "weaviateclass",
+}
+
+
+def _selector_name(key: str) -> bool:
+    normalized = re.sub("[^a-z0-9]", "", key.lower())
+    return any(normalized.removeprefix(prefix) in _SELECTORS for prefix in ("", "x", "xretrieval"))
+
+
+def _reject_payload_selectors(payload) -> None:
+    pending = [payload]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, dict):
+            if any(_selector_name(key) for key in value):
+                raise HTTPException(status_code=400, detail="Owner and collection selectors are not accepted")
+            pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
+
+
+async def _authorized_datastore(
+    request: Request, store: DataStore = Depends(_resolve_datastore),
+) -> DataStore:
+    if OWNER_BINDINGS_FILE is not None:
+        if any(_selector_name(key) for key in request.headers) or any(
+            _selector_name(key) for key in request.query_params
+        ):
+            raise HTTPException(status_code=400, detail="Owner and collection selectors are not accepted")
+        if request.headers.get("content-type", "").lower().startswith("multipart/form-data"):
+            form = await request.form()
+            if any(_selector_name(key) for key in form):
+                raise HTTPException(status_code=400, detail="Owner and collection selectors are not accepted")
+        else:
+            try:
+                payload = await request.json()
+            except (ValueError, UnicodeError):
+                payload = None  # The route model handles malformed bodies.
+            _reject_payload_selectors(payload)
+    return store
+
+
+def _log_request_error(operation: str, error: Exception) -> None:
+    if OWNER_BINDINGS_FILE is not None:
+        logger.error("Private retrieval {} failed ({})", operation, type(error).__name__)
+    else:
+        logger.error(error)
+
+
+app = FastAPI()
 app.mount("/.well-known", StaticFiles(directory=".well-known"), name="static")
 
 # Create a sub-application, in order to access just the query endpoint in an OpenAPI schema, found at http://0.0.0.0:8000/sub/openapi.json when the app is running locally
@@ -42,7 +123,6 @@ sub_app = FastAPI(
     description="A retrieval API for querying and filtering documents based on natural language queries and metadata",
     version="1.0.0",
     servers=[{"url": "https://your-app-url.com"}],
-    dependencies=[Depends(validate_token)],
 )
 app.mount("/sub", sub_app)
 
@@ -54,7 +134,13 @@ app.mount("/sub", sub_app)
 async def upsert_file(
     file: UploadFile = File(...),
     metadata: Optional[str] = Form(None),
+    store: DataStore = Depends(_authorized_datastore),
 ):
+    if OWNER_BINDINGS_FILE is not None and metadata:
+        try:
+            _reject_payload_selectors(json.loads(metadata))
+        except ValueError as err:
+            raise HTTPException(status_code=400, detail="Invalid file metadata") from err
     try:
         metadata_obj = (
             DocumentMetadata.parse_raw(metadata)
@@ -64,14 +150,19 @@ async def upsert_file(
     except:
         metadata_obj = DocumentMetadata(source=Source.file)
 
-    document = await get_document_from_file(file, metadata_obj)
-
+    if OWNER_BINDINGS_FILE is None:
+        document = await get_document_from_file(file, metadata_obj)
     try:
-        ids = await datastore.upsert([document])
+        if OWNER_BINDINGS_FILE is not None:
+            document = await get_document_from_file(file, metadata_obj, private=True)
+        ids = await store.upsert([document])
         return UpsertResponse(ids=ids)
     except Exception as e:
-        logger.error(e)
-        raise HTTPException(status_code=500, detail=f"str({e})")
+        _log_request_error("file upsert", e)
+        if OWNER_BINDINGS_FILE is not None and isinstance(e, WeaviateBatchWriteError):
+            raise HTTPException(status_code=502, detail=e.as_http_detail()) from None
+        detail = "Internal Service Error" if OWNER_BINDINGS_FILE is not None else f"str({e})"
+        raise HTTPException(status_code=500, detail=detail) from None
 
 
 @app.post(
@@ -80,16 +171,17 @@ async def upsert_file(
 )
 async def upsert(
     request: UpsertRequest = Body(...),
+    store: DataStore = Depends(_authorized_datastore),
 ):
     try:
-        ids = await datastore.upsert(request.documents)
+        ids = await store.upsert(request.documents)
         return UpsertResponse(ids=ids)
     except WeaviateBatchWriteError as e:
-        logger.error(e)
-        raise HTTPException(status_code=502, detail=e.as_http_detail())
+        _log_request_error("upsert", e)
+        raise HTTPException(status_code=502, detail=e.as_http_detail()) from None
     except Exception as e:
-        logger.error(e)
-        raise HTTPException(status_code=500, detail="Internal Service Error")
+        _log_request_error("upsert", e)
+        raise HTTPException(status_code=500, detail="Internal Service Error") from None
 
 
 @app.post(
@@ -98,15 +190,16 @@ async def upsert(
 )
 async def query_main(
     request: QueryRequest = Body(...),
+    store: DataStore = Depends(_authorized_datastore),
 ):
     try:
-        results = await datastore.query(
+        results = await store.query(
             request.queries,
         )
         return QueryResponse(results=results)
     except Exception as e:
-        logger.error(e)
-        raise HTTPException(status_code=500, detail="Internal Service Error")
+        _log_request_error("query", e)
+        raise HTTPException(status_code=500, detail="Internal Service Error") from None
 
 
 @sub_app.post(
@@ -117,15 +210,16 @@ async def query_main(
 )
 async def query(
     request: QueryRequest = Body(...),
+    store: DataStore = Depends(_authorized_datastore),
 ):
     try:
-        results = await datastore.query(
+        results = await store.query(
             request.queries,
         )
         return QueryResponse(results=results)
     except Exception as e:
-        logger.error(e)
-        raise HTTPException(status_code=500, detail="Internal Service Error")
+        _log_request_error("query", e)
+        raise HTTPException(status_code=500, detail="Internal Service Error") from None
 
 
 @app.delete(
@@ -134,27 +228,45 @@ async def query(
 )
 async def delete(
     request: DeleteRequest = Body(...),
+    store: DataStore = Depends(_authorized_datastore),
 ):
+    if OWNER_BINDINGS_FILE is not None:
+        if request.delete_all:
+            raise HTTPException(status_code=403, detail="Collection-wide deletion is not allowed")
+        if request.ids is not None:
+            allowed = request.filter is None and request.ids and all(
+                item.strip() for item in request.ids
+            )
+        else:
+            allowed = request.filter and any(
+                value and value.strip()
+                for value in (request.filter.source_id, request.filter.document_id)
+            )
+        if not allowed:
+            raise HTTPException(status_code=400, detail="Use document IDs or a source or document ID filter")
     if not (request.ids or request.filter or request.delete_all):
         raise HTTPException(
             status_code=400,
             detail="One of ids, filter, or delete_all is required",
         )
     try:
-        success = await datastore.delete(
+        success = await store.delete(
             ids=request.ids,
             filter=request.filter,
             delete_all=request.delete_all,
         )
         return DeleteResponse(success=success)
     except Exception as e:
-        logger.error(e)
-        raise HTTPException(status_code=500, detail="Internal Service Error")
+        _log_request_error("delete", e)
+        raise HTTPException(status_code=500, detail="Internal Service Error") from None
 
 
 @app.on_event("startup")
 async def startup():
     global datastore
+    if OWNER_BINDINGS_FILE is not None:
+        app.state.owner_datastores = await OwnerDatastores.load(OWNER_BINDINGS_FILE, WEAVIATE_CLASS)
+        return
     datastore = await get_datastore()
 
 

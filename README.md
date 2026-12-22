@@ -301,6 +301,24 @@ The API requires the following environment variables to work:
 | `BEARER_TOKEN`   | Yes      | This is a secret token that you need to authenticate your requests to the API. You can generate one using any tool or method you prefer, such as [jwt.io](https://jwt.io/).                                                                                   |
 | `OPENAI_API_KEY` | Yes      | This is your OpenAI API key that you need to generate embeddings using the `text-embedding-ada-002` model. You can get an API key by creating an account on [OpenAI](https://openai.com/).                                                                    |
 
+### Account-bound Weaviate routing
+
+Set `DATASTORE=weaviate` and `RETRIEVAL_OWNER_BINDINGS_FILE` on a dedicated authenticated retrieval service to route accounts to separate collections. Without the bindings setting, the service continues to use `BEARER_TOKEN` and the configured datastore. The local development server requires the legacy configuration.
+
+The bindings file is a private JSON file up to 1 MiB, owned by the service account. Set permissions to `0600` or `0400`, keep its directory under operator control, and mount the directory when running the service in a container. The file contains one `installation_id` and a `bindings` array. Each record contains:
+
+| Field | Value |
+|---|---|
+| `owner_id` | The account's immutable lowercase UUID. |
+| `binding_id` | A distinct lowercase UUID identifying this retrieval binding. |
+| `collection` | An existing compatible Weaviate collection named `<InstallationPrefix>User<owner_uuid_without_hyphens>`. Use a distinct prefix for each installation. |
+| `token_sha256` | The lowercase SHA-256 hex digest of a unique randomly generated bearer token. Keep the raw token on the calling server. |
+| `enabled` | A JSON boolean controlling authorization. |
+
+Provision collections with the Weaviate schema for this version before starting the service. Startup validates each enabled binding and its collection. Private clients send `X-Retrieval-Binding` with the expected `binding_id`. The bearer token determines the collection, and the assertion must match that token's binding. This applies to queries, file uploads, writes and deletions. The private API accepts deletion by document IDs or a filter containing a source or document ID. Collection-wide deletion is unavailable to account tokens.
+
+To rotate a token, atomically replace the file with the new digest and give the caller the matching credential. To revoke a token, disable or remove its binding. The server checks the file on each request, so subsequent requests see rotations and revocations. Start the server again after adding or remapping a binding so it can validate the new collection. An unreadable or invalid registry rejects private requests. Run separate compatibility tests with the target Weaviate before using this mode with existing data.
+
 ### Using the plugin with Azure OpenAI
 
 The Azure Open AI uses URLs that are specific to your resource and references models not by model name but by the deployment id. As a result, you need to set additional environment variables for this case.
