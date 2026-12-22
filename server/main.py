@@ -7,6 +7,7 @@ import uvicorn
 from fastapi import FastAPI, File, Form, HTTPException, Depends, Body, Request, UploadFile
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
 from loguru import logger
 
 from models.api import (
@@ -19,9 +20,16 @@ from models.api import (
 )
 from datastore.datastore import DataStore
 from datastore.factory import get_datastore
-from datastore.providers.weaviate_datastore import WEAVIATE_CLASS, WeaviateBatchWriteError
+from datastore.providers.weaviate_datastore import (
+    WEAVIATE_CLASS, WeaviateBatchWriteError, WeaviateCollectionConflict,
+)
 from services.file import get_document_from_file
-from server.owner_routing import OWNER_BINDINGS_ENV, OwnerBindingsError, OwnerDatastores
+from server.owner_routing import (
+    OWNER_BINDINGS_ENV, OwnerBindingsError, OwnerDatastores, _unique_json_members,
+)
+from server.owner_provisioning import (
+    InvalidOwnerProvisioningRequest, OwnerProvisioner, OwnerProvisioningConflict,
+)
 
 from models.models import DocumentMetadata, Source
 
@@ -58,6 +66,13 @@ def _resolve_datastore(
         selected = routing.resolve(credentials.credentials, binding_headers[0])
     except OwnerBindingsError as err:
         raise HTTPException(status_code=503, detail="Owner routing unavailable") from err
+    provisioner = getattr(app.state, "owner_provisioner", None)
+    if selected is None and provisioner is not None:
+        try:
+            selected = provisioner.resolve(credentials.credentials, binding_headers[0])
+        except Exception as err:
+            _log_request_error("owner routing", err)
+            raise HTTPException(status_code=503, detail="Owner routing unavailable") from None
     if selected is None:
         raise HTTPException(status_code=401, detail="Invalid or missing token")
     return selected
@@ -125,6 +140,36 @@ sub_app = FastAPI(
     servers=[{"url": "https://your-app-url.com"}],
 )
 app.mount("/sub", sub_app)
+
+
+@app.put("/internal/owner-bindings", include_in_schema=False)
+async def provision_owner_binding(request: Request):
+    provisioner = getattr(app.state, "owner_provisioner", None)
+    if provisioner is None:
+        raise HTTPException(status_code=404, detail="Not found")
+    authorization = request.headers.getlist("Authorization")
+    if len(authorization) != 1 or not provisioner.authorized(authorization[0]):
+        raise HTTPException(status_code=401, detail="Invalid or missing token")
+    if request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
+        raise HTTPException(status_code=400, detail="Invalid owner provisioning request")
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > 2048:
+            raise HTTPException(status_code=413, detail="Owner provisioning request is too large")
+        body.extend(chunk)
+    try:
+        payload = json.loads(body, object_pairs_hook=_unique_json_members)
+    except (ValueError, UnicodeError):
+        raise HTTPException(status_code=400, detail="Invalid owner provisioning request") from None
+    try:
+        return await run_in_threadpool(provisioner.provision, payload)
+    except InvalidOwnerProvisioningRequest:
+        raise HTTPException(status_code=400, detail="Invalid owner provisioning request") from None
+    except (OwnerProvisioningConflict, WeaviateCollectionConflict):
+        raise HTTPException(status_code=409, detail="Owner binding conflict") from None
+    except Exception as error:
+        _log_request_error("owner provisioning", error)
+        raise HTTPException(status_code=503, detail="Owner provisioning unavailable") from None
 
 
 @app.post(
@@ -264,6 +309,7 @@ async def delete(
 @app.on_event("startup")
 async def startup():
     global datastore
+    app.state.owner_provisioner = OwnerProvisioner.from_env(OWNER_BINDINGS_FILE, WEAVIATE_CLASS)
     if OWNER_BINDINGS_FILE is not None:
         app.state.owner_datastores = await OwnerDatastores.load(OWNER_BINDINGS_FILE, WEAVIATE_CLASS)
         return

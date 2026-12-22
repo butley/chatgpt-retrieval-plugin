@@ -317,7 +317,13 @@ The bindings file is a private JSON file up to 1 MiB, owned by the service accou
 
 Provision collections with the Weaviate schema for this version before starting the service. Startup validates each enabled binding and its collection. Private clients send `X-Retrieval-Binding` with the expected `binding_id`. The bearer token determines the collection, and the assertion must match that token's binding. This applies to queries, file uploads, writes and deletions. The private API accepts deletion by document IDs or a filter containing a source or document ID. Collection-wide deletion is unavailable to account tokens.
 
-To rotate a token, atomically replace the file with the new digest and give the caller the matching credential. To revoke a token, disable or remove its binding. The server checks the file on each request, so subsequent requests see rotations and revocations. Start the server again after adding or remapping a binding so it can validate the new collection. An unreadable or invalid registry rejects private requests. Run separate compatibility tests with the target Weaviate before using this mode with existing data.
+To rotate a token in the bindings file, atomically replace the file with the new digest and give the caller the matching credential. To revoke one of those tokens, disable or remove its binding. The server checks the file on each request, so subsequent requests see rotations and revocations. Start the server again after adding or remapping a binding in the file so it can validate the new collection. An unreadable or invalid registry rejects private requests. Run separate compatibility tests with the target Weaviate before using this mode with existing data.
+
+#### Automated collection provisioning
+
+Set both `RETRIEVAL_OWNER_PROVISION_TOKEN_SHA256` and `RETRIEVAL_OWNER_PROVISION_DB` on an account-bound service to enable `PUT /internal/owner-bindings`. The first variable stores a SHA-256 digest of a dedicated provisioning bearer token. The second is an absolute SQLite path in a writable, persistent directory owned by the service with mode `0700`. Back up the database with the bindings file and the Weaviate data. Automated bindings and the original file remain active together.
+
+The trusted account gateway supplies the provisioning token in the Authorization header and sends `installationId`, `ownerId`, `bindingId` and a distinct random data `token` in JSON. Use base64url tokens of 32–128 characters and persist the data token before the first request. The service verifies the installation, reserves the binding and creates its own Weaviate collection. It returns the three IDs once the collection is ready. Repeating the same request can finish interrupted provisioning. A different binding, token or collection cannot replace an existing owner through this operation. Data endpoints continue to require the data token and the matching binding assertion.
 
 ### Using the plugin with Azure OpenAI
 
