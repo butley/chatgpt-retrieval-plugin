@@ -2,6 +2,7 @@ import asyncio
 import os
 import re
 import uuid
+from copy import deepcopy
 from datetime import date
 from typing import Dict, List, Optional, Set
 
@@ -175,7 +176,18 @@ class WeaviateDataStore(DataStore):
             raise WeaviateBatchWriteError(succeeded_ids, failed_document_ids)
         return succeeded_ids
 
-    def __init__(self):
+    def __init__(self, *, collection_name: Optional[str] = None):
+        """Bind to one collection. Explicit selections must already be provisioned."""
+        if collection_name is not None and not re.fullmatch(
+            r"[A-Z][A-Za-z0-9_]*", collection_name
+        ):
+            raise ValueError("Invalid Weaviate collection name")
+
+        self._collection_name = (
+            WEAVIATE_CLASS if collection_name is None else collection_name
+        )
+        schema = deepcopy(SCHEMA)
+        schema["class"] = self.collection_name
         auth_credentials = self._build_auth_credentials()
 
         url = os.environ.get("WEAVIATE_URL", WEAVIATE_URL_DEFAULT)
@@ -185,20 +197,37 @@ class WeaviateDataStore(DataStore):
         )
         self.client = Client(url, auth_client_secret=auth_credentials)
 
-        if self.client.schema.contains(SCHEMA):
-            current_schema = self.client.schema.get(WEAVIATE_CLASS)
-            current_schema_properties = extract_schema_properties(current_schema)
+        if collection_name is not None:
+            if not self.client.schema.exists(self.collection_name):
+                raise ValueError("Explicit Weaviate collection has not been provisioned")
+            current_schema = self.client.schema.get(self.collection_name)
+            properties = {
+                prop["name"]: prop["dataType"] for prop in current_schema["properties"]
+            }
+            if current_schema["class"] != self.collection_name or any(
+                properties.get(prop["name"]) != prop["dataType"]
+                for prop in schema["properties"]
+            ):
+                raise ValueError("Explicit Weaviate collection has an incompatible schema")
+            return
 
+        if self.client.schema.contains(schema):
+            current_schema = self.client.schema.get(self.collection_name)
+            current_schema_properties = extract_schema_properties(current_schema)
             logger.debug(
-                f"Found index {WEAVIATE_CLASS} with properties {current_schema_properties}"
+                f"Found index {self.collection_name} with properties {current_schema_properties}"
             )
             logger.debug("Will reuse this schema")
         else:
-            new_schema_properties = extract_schema_properties(SCHEMA)
+            new_schema_properties = extract_schema_properties(schema)
             logger.debug(
-                f"Creating collection {WEAVIATE_CLASS} with properties {new_schema_properties}"
+                f"Creating collection {self.collection_name} with properties {new_schema_properties}"
             )
-            self.client.schema.create_class(SCHEMA)
+            self.client.schema.create_class(schema)
+
+    @property
+    def collection_name(self) -> str:
+        return self._collection_name
 
     def _new_manual_batch(self) -> Batch:
         """Create an isolated batch with no automatic flush or background workers.
@@ -244,7 +273,7 @@ class WeaviateDataStore(DataStore):
         for doc_id, doc_chunks in chunks.items():
             logger.debug(f"Upserting {doc_id} with {len(doc_chunks)} chunks")
             for doc_chunk in doc_chunks:
-                doc_uuid = str(generate_uuid5(doc_chunk, WEAVIATE_CLASS))
+                doc_uuid = str(generate_uuid5(doc_chunk, self.collection_name))
                 object_document_ids[doc_uuid] = doc_id
                 metadata = doc_chunk.metadata
                 doc_chunk_dict = doc_chunk.dict()
@@ -265,7 +294,7 @@ class WeaviateDataStore(DataStore):
                     {
                         "uuid": doc_uuid,
                         "data_object": doc_chunk_dict,
-                        "class_name": WEAVIATE_CLASS,
+                        "class_name": self.collection_name,
                         "vector": doc_chunk_dict.pop("embedding"),
                     }
                 )
@@ -307,7 +336,7 @@ class WeaviateDataStore(DataStore):
             if not hasattr(query, "filter") or not query.filter:
                 result = (
                     self.client.query.get(
-                        WEAVIATE_CLASS,
+                        self.collection_name,
                         [
                             "chunk_id",
                             "document_id",
@@ -328,7 +357,7 @@ class WeaviateDataStore(DataStore):
                 filters_ = self.build_filters(query.filter)
                 result = (
                     self.client.query.get(
-                        WEAVIATE_CLASS,
+                        self.collection_name,
                         [
                             "chunk_id",
                             "document_id",
@@ -348,7 +377,7 @@ class WeaviateDataStore(DataStore):
                 )
 
             query_results: List[DocumentChunkWithScore] = []
-            response = result["data"]["Get"][WEAVIATE_CLASS]
+            response = result["data"]["Get"][self.collection_name]
 
             for resp in response:
                 result = DocumentChunkWithScore(
@@ -381,12 +410,12 @@ class WeaviateDataStore(DataStore):
         Returns whether the operation was successful.
         """
         if delete_all:
-            logger.debug(f"Deleting all vectors in index {WEAVIATE_CLASS}")
+            logger.debug(f"Deleting all vectors in index {self.collection_name}")
             # Every plugin write sets chunk_id. Keep the class and its indexes
             # intact. Weaviate can cap a batch below the number of matches.
             while True:
                 result = self.client.batch.delete_objects(
-                    class_name=WEAVIATE_CLASS,
+                    class_name=self.collection_name,
                     where={"path": ["chunk_id"], "operator": "Like", "valueString": "*"},
                 )["results"]
                 if result["failed"]:
@@ -404,9 +433,11 @@ class WeaviateDataStore(DataStore):
 
             where_clause = {"operator": "Or", "operands": operands}
 
-            logger.debug(f"Deleting vectors from index {WEAVIATE_CLASS} with ids {ids}")
+            logger.debug(
+                f"Deleting vectors from index {self.collection_name} with ids {ids}"
+            )
             result = self.client.batch.delete_objects(
-                class_name=WEAVIATE_CLASS, where=where_clause, output="verbose"
+                class_name=self.collection_name, where=where_clause, output="verbose"
             )
 
             if not bool(result["results"]["successful"]):
@@ -418,10 +449,10 @@ class WeaviateDataStore(DataStore):
             where_clause = self.build_filters(filter)
 
             logger.debug(
-                f"Deleting vectors from index {WEAVIATE_CLASS} with filter {where_clause}"
+                f"Deleting vectors from index {self.collection_name} with filter {where_clause}"
             )
             result = self.client.batch.delete_objects(
-                class_name=WEAVIATE_CLASS, where=where_clause
+                class_name=self.collection_name, where=where_clause
             )
 
             if not bool(result["results"]["successful"]):

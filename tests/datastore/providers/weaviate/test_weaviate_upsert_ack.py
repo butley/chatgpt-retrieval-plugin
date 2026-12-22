@@ -1,5 +1,6 @@
 import os
 from typing import Dict, List
+from unittest.mock import Mock, patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -57,7 +58,11 @@ def chunks() -> Dict[str, List[DocumentChunk]]:
 
 
 def datastore(response_factory) -> WeaviateDataStore:
-    store = object.__new__(WeaviateDataStore)
+    client = Mock()
+    client.schema.contains.return_value = True
+    client.schema.get.return_value = weaviate_datastore.SCHEMA
+    with patch.object(weaviate_datastore, "Client", return_value=client):
+        store = WeaviateDataStore()
     store._new_manual_batch = lambda: CallbackBatch(response_factory)
     return store
 
