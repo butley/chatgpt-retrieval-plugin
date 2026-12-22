@@ -85,6 +85,13 @@ def extract_schema_properties(schema):
     return {property["name"] for property in properties}
 
 
+RETRIEVAL_METADATA_SCHEMA = [
+    {"name": "doc_type", "dataType": ["string"], "description": "Document type"},
+    {"name": "reference", "dataType": ["string"], "description": "Text reference"},
+]
+RETRIEVAL_METADATA_FIELDS = frozenset(prop["name"] for prop in RETRIEVAL_METADATA_SCHEMA)
+
+
 class WeaviateBatchWriteError(RuntimeError):
     """A batch response rejected or omitted one or more document objects."""
 
@@ -102,6 +109,8 @@ class WeaviateBatchWriteError(RuntimeError):
 
 
 class WeaviateDataStore(DataStore):
+    _metadata_fields = frozenset()
+
     @staticmethod
     def _normalize_created_at(created_at: Optional[str]) -> Optional[str]:
         """Make a valid date-only value acceptable to Weaviate's date property."""
@@ -206,24 +215,48 @@ class WeaviateDataStore(DataStore):
             }
             if current_schema["class"] != self.collection_name or any(
                 properties.get(prop["name"]) != prop["dataType"]
-                for prop in schema["properties"]
+                for prop in schema["properties"] + RETRIEVAL_METADATA_SCHEMA
             ):
                 raise ValueError("Explicit Weaviate collection has an incompatible schema")
+            self._metadata_fields = RETRIEVAL_METADATA_FIELDS
             return
 
         if self.client.schema.contains(schema):
             current_schema = self.client.schema.get(self.collection_name)
             current_schema_properties = extract_schema_properties(current_schema)
+            self._metadata_fields = frozenset(
+                prop["name"] for prop in current_schema["properties"]
+                if prop["name"] in RETRIEVAL_METADATA_FIELDS and prop["dataType"] == ["string"]
+            )
             logger.debug(
                 f"Found index {self.collection_name} with properties {current_schema_properties}"
             )
             logger.debug("Will reuse this schema")
         else:
+            schema = {
+                **schema,
+                "properties": schema["properties"] + deepcopy(RETRIEVAL_METADATA_SCHEMA),
+            }
+            self._metadata_fields = RETRIEVAL_METADATA_FIELDS
             new_schema_properties = extract_schema_properties(schema)
             logger.debug(
                 f"Creating collection {self.collection_name} with properties {new_schema_properties}"
             )
             self.client.schema.create_class(schema)
+
+    def _check_metadata_fields(self, metadata) -> None:
+        for name in RETRIEVAL_METADATA_FIELDS - self._metadata_fields:
+            if getattr(metadata, name) is not None:
+                raise ValueError(f"Weaviate collection does not support {name}")
+
+    def _chunk_payload(self, chunk: DocumentChunk) -> DocumentChunk:
+        self._check_metadata_fields(chunk.metadata)
+        excluded = set(RETRIEVAL_METADATA_FIELDS - self._metadata_fields)
+        if self._metadata_fields == RETRIEVAL_METADATA_FIELDS and chunk.metadata.type is None:
+            excluded.add("type")
+        # Preserve the chunk representation used for object IDs by older schemas
+        # and by the expanded schema shipped to staging.
+        return chunk.copy(exclude={"metadata": excluded})
 
     @property
     def collection_name(self) -> str:
@@ -273,6 +306,7 @@ class WeaviateDataStore(DataStore):
         for doc_id, doc_chunks in chunks.items():
             logger.debug(f"Upserting {doc_id} with {len(doc_chunks)} chunks")
             for doc_chunk in doc_chunks:
+                doc_chunk = self._chunk_payload(doc_chunk)
                 doc_uuid = str(generate_uuid5(doc_chunk, self.collection_name))
                 object_document_ids[doc_uuid] = doc_id
                 metadata = doc_chunk.metadata
@@ -333,48 +367,17 @@ class WeaviateDataStore(DataStore):
 
         async def _single_query(query: QueryWithEmbedding) -> QueryResult:
             logger.debug(f"Query: {query.query}")
-            if not hasattr(query, "filter") or not query.filter:
-                result = (
-                    self.client.query.get(
-                        self.collection_name,
-                        [
-                            "chunk_id",
-                            "document_id",
-                            "text",
-                            "source",
-                            "source_id",
-                            "url",
-                            "created_at",
-                            "author",
-                        ],
-                    )
-                    .with_hybrid(query=query.query, alpha=0.5, vector=query.embedding)
-                    .with_limit(query.top_k)  # type: ignore
-                    .with_additional(["score", "vector"])
-                    .do()
-                )
-            else:
-                filters_ = self.build_filters(query.filter)
-                result = (
-                    self.client.query.get(
-                        self.collection_name,
-                        [
-                            "chunk_id",
-                            "document_id",
-                            "text",
-                            "source",
-                            "source_id",
-                            "url",
-                            "created_at",
-                            "author",
-                        ],
-                    )
-                    .with_hybrid(query=query.query, alpha=0.5, vector=query.embedding)
-                    .with_where(filters_)
-                    .with_limit(query.top_k)  # type: ignore
-                    .with_additional(["score", "vector"])
-                    .do()
-                )
+            fields = ["chunk_id", "document_id", "text", "source", "source_id",
+                      "url", "created_at", "author", *sorted(self._metadata_fields)]
+            builder = self.client.query.get(self.collection_name, fields).with_hybrid(
+                query=query.query, alpha=0.5, vector=query.embedding
+            )
+            if query.filter:
+                self._check_metadata_fields(query.filter)
+                where = self.build_filters(query.filter)
+                if where["operands"]:
+                    builder = builder.with_where(where)
+            result = builder.with_limit(query.top_k).with_additional(["score", "vector"]).do()
 
             query_results: List[DocumentChunkWithScore] = []
             response = result["data"]["Get"][self.collection_name]
@@ -392,6 +395,8 @@ class WeaviateDataStore(DataStore):
                         url=resp["url"],
                         created_at=resp["created_at"],
                         author=resp["author"],
+                        doc_type=resp.get("doc_type"),
+                        reference=resp.get("reference"),
                     ),
                 )
                 query_results.append(result)
@@ -446,6 +451,7 @@ class WeaviateDataStore(DataStore):
                 )
 
         if filter:
+            self._check_metadata_fields(filter)
             where_clause = self.build_filters(filter)
 
             logger.debug(
