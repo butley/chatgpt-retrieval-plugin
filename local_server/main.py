@@ -1,9 +1,11 @@
 # This is a version of the main.py file found in ../../../server/main.py for testing the plugin locally.
 # Use the command `poetry run dev` to run this.
+import os
 from typing import Optional
 import uvicorn
 from fastapi import FastAPI, File, Form, HTTPException, Body, UploadFile
 from loguru import logger
+from server.owner_routing import OWNER_BINDINGS_ENV
 
 from models.api import (
     DeleteRequest,
@@ -141,6 +143,8 @@ async def delete(
 @app.on_event("startup")
 async def startup():
     global datastore
+    if os.environ.get(OWNER_BINDINGS_ENV) is not None:
+        raise RuntimeError("Owner routing requires the authenticated retrieval server")
     datastore = await get_datastore()
 
 
