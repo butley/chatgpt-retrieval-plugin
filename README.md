@@ -325,6 +325,12 @@ Set both `RETRIEVAL_OWNER_PROVISION_TOKEN_SHA256` and `RETRIEVAL_OWNER_PROVISION
 
 The trusted account gateway supplies the provisioning token in the Authorization header and sends `installationId`, `ownerId`, `bindingId` and a distinct random data `token` in JSON. Use base64url tokens of 32–128 characters and persist the data token before the first request. The service verifies the installation, reserves the binding and creates its own Weaviate collection. It returns the three IDs once the collection is ready. Repeating the same request can finish interrupted provisioning. A different binding, token or collection cannot replace an existing owner through this operation. Data endpoints continue to require the data token and the matching binding assertion.
 
+#### Shared container with separate listeners
+
+Run `python -m server.consolidated` with the legacy and account-bound settings to serve both routes from one container. The supervisor starts the legacy HTTP listener on `PORT` (default `9982`) with `BEARER_TOKEN` and `WEAVIATE_CLASS`. It starts the owner HTTP listener on `RETRIEVAL_OWNER_PORT` (default `9983`) with the owner registry and optional provisioning database. Both listeners use the same Weaviate and embedding settings. Keep the owner listener on the container network and expose it only through the HTTPS proxy. Configure the proxy to strip the owner route prefix before forwarding to the owner listener. Preserve the existing legacy port and bearer authentication for its clients.
+
+Mount the existing static registry directory read-only and the provisioning database directory read-write. The legacy collection remains reserved on the owner listener. Set `RETRIEVAL_OWNER_RESERVED_CLASS` if there is a historical collection to reserve as well. Use a container restart policy and check both listeners in the health check. Give the container a shutdown grace period of at least 15 seconds, which allows the supervisor to terminate and reap both listeners.
+
 ### Using the plugin with Azure OpenAI
 
 The Azure Open AI uses URLs that are specific to your resource and references models not by model name but by the deployment id. As a result, you need to set additional environment variables for this case.

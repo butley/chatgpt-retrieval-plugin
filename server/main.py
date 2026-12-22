@@ -1,3 +1,4 @@
+import hashlib
 import hmac
 import json
 import os
@@ -42,6 +43,18 @@ if OWNER_BINDINGS_FILE is None:
 OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY")
 assert OPENAI_API_KEY is not None
 
+
+def _matches_legacy_token(token: object) -> bool:
+    digest = os.environ.get("RETRIEVAL_OWNER_LEGACY_TOKEN_SHA256")
+    if not isinstance(token, str) or not digest:
+        return False
+    try:
+        encoded = token.encode()
+    except UnicodeEncodeError:
+        return False
+    return hmac.compare_digest(hashlib.sha256(encoded).hexdigest().encode(), digest.encode())
+
+
 def _resolve_datastore(
     request: Request,
     credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme),
@@ -57,7 +70,7 @@ def _resolve_datastore(
         return datastore
 
     binding_headers = request.headers.getlist("X-Retrieval-Binding")
-    if len(binding_headers) != 1:
+    if len(binding_headers) != 1 or _matches_legacy_token(credentials.credentials):
         raise HTTPException(status_code=401, detail="Invalid credentials or binding")
     routing = getattr(app.state, "owner_datastores", None)
     if routing is None:
@@ -161,6 +174,8 @@ async def provision_owner_binding(request: Request):
         payload = json.loads(body, object_pairs_hook=_unique_json_members)
     except (ValueError, UnicodeError):
         raise HTTPException(status_code=400, detail="Invalid owner provisioning request") from None
+    if isinstance(payload, dict) and _matches_legacy_token(payload.get("token")):
+        raise HTTPException(status_code=409, detail="Owner binding conflict")
     try:
         return await run_in_threadpool(provisioner.provision, payload)
     except InvalidOwnerProvisioningRequest:
@@ -309,9 +324,15 @@ async def delete(
 @app.on_event("startup")
 async def startup():
     global datastore
-    app.state.owner_provisioner = OwnerProvisioner.from_env(OWNER_BINDINGS_FILE, WEAVIATE_CLASS)
+    reserved_classes = (WEAVIATE_CLASS,)
+    previous_class = os.environ.get("RETRIEVAL_OWNER_RESERVED_CLASS")
+    if previous_class:
+        if not re.fullmatch(r"[A-Z][A-Za-z0-9_]*", previous_class):
+            raise OwnerBindingsError("Invalid reserved owner collection")
+        reserved_classes += (previous_class,)
+    app.state.owner_provisioner = OwnerProvisioner.from_env(OWNER_BINDINGS_FILE, *reserved_classes)
     if OWNER_BINDINGS_FILE is not None:
-        app.state.owner_datastores = await OwnerDatastores.load(OWNER_BINDINGS_FILE, WEAVIATE_CLASS)
+        app.state.owner_datastores = await OwnerDatastores.load(OWNER_BINDINGS_FILE, *reserved_classes)
         return
     datastore = await get_datastore()
 

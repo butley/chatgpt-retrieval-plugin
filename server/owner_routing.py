@@ -72,7 +72,7 @@ def _matches(pattern: re.Pattern, value) -> bool:
     return isinstance(value, str) and pattern.fullmatch(value) is not None
 
 
-def read_owner_registry(path: str, reserved_collection: str) -> Tuple[str, List[OwnerBinding]]:
+def read_owner_registry(path: str, *reserved_collections: str) -> Tuple[str, List[OwnerBinding]]:
     registry = _read_registry(path)
     if not isinstance(registry, dict) or registry.keys() != {"installation_id", "bindings"}:
         raise OwnerBindingsError("Invalid owner bindings registry shape")
@@ -82,7 +82,7 @@ def read_owner_registry(path: str, reserved_collection: str) -> Tuple[str, List[
 
     bindings = []
     used = set()
-    reserved = {"openaidocument", reserved_collection.casefold()}
+    reserved = {"openaidocument", *(name.casefold() for name in reserved_collections)}
     for row in registry["bindings"]:
         if not isinstance(row, dict) or row.keys() != {
             "owner_id", "binding_id", "collection", "token_sha256", "enabled",
@@ -114,29 +114,29 @@ class OwnerDatastores:
     def __init__(
         self,
         path: str,
-        reserved_collection: str,
+        reserved_collections: Tuple[str, ...],
         stores: Dict[Tuple[str, str, str, str], DataStore],
     ):
         self._path = path
-        self._reserved_collection = reserved_collection
+        self._reserved_collections = reserved_collections
         self._stores = stores
 
     @classmethod
-    async def load(cls, path: str, reserved_collection: str):
+    async def load(cls, path: str, *reserved_collections: str):
         if os.environ.get("DATASTORE") != "weaviate":
             raise OwnerBindingsError("Owner routing requires the Weaviate datastore")
         stores = {}
-        _, bindings = read_owner_registry(path, reserved_collection)
+        _, bindings = read_owner_registry(path, *reserved_collections)
         for binding in bindings:
             if binding.enabled:
                 stores[binding.store_key] = await get_datastore(collection_name=binding.collection)
-        return cls(path, reserved_collection, stores)
+        return cls(path, reserved_collections, stores)
 
     def resolve(self, token: str, binding_assertion: str) -> Optional[DataStore]:
         # Revocation and rotation take effect on the next request. New or
         # remapped bindings cannot use a provider that startup did not validate.
         token_digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
-        _, bindings = read_owner_registry(self._path, self._reserved_collection)
+        _, bindings = read_owner_registry(self._path, *self._reserved_collections)
         for binding in bindings:
             if binding.enabled and hmac.compare_digest(binding.token_sha256, token_digest):
                 if binding.binding_id != binding_assertion:
